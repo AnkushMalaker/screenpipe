@@ -180,6 +180,9 @@ fn server_access_policy(
 }
 
 pub(crate) fn server_access_allowed(app: &tauri::AppHandle, store: &SettingsStore) -> bool {
+    if cfg!(feature = "no-account-gate") {
+        return true;
+    }
     let startup_authentication = app
         .try_state::<crate::startup_auth::AuthenticationStatus>()
         .map(|status| *status)
@@ -207,6 +210,9 @@ pub(crate) fn server_access_allowed(app: &tauri::AppHandle, store: &SettingsStor
 /// Personal accounts may record on a verified free plan. Managed accounts and
 /// deployments require native organization policy and seat authorization.
 pub(crate) fn recording_access_allowed(app: &tauri::AppHandle, store: &SettingsStore) -> bool {
+    if cfg!(feature = "no-account-gate") {
+        return true;
+    }
     if !crate::app_mode::for_settings(store) && basic_domain_blocks_capture(&store.user) {
         return false;
     }
@@ -430,7 +436,7 @@ pub(crate) fn refresh_history_access_policy(
 }
 
 fn history_access_restricted(is_enterprise_build: bool, free_or_unattributed: bool) -> bool {
-    !is_enterprise_build && free_or_unattributed
+    !cfg!(feature = "no-account-gate") && !is_enterprise_build && free_or_unattributed
 }
 
 fn capture_intended_now(wants_recording: &AtomicBool) -> bool {
@@ -854,6 +860,63 @@ async fn probe_server_health(health_url: &str, api_key: Option<&str>) -> bool {
     false
 }
 
+/// Explicit viewer mode: never start or replace the independently managed recorder.
+pub fn external_server_mode() -> bool {
+    std::env::var("SCREENPIPE_EXTERNAL_SERVER")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"))
+}
+
+/// Resolve the API auth key and publish it to the shared cache so
+/// `get_local_api_config` can hand it to the webview.
+///
+/// On the external-server path the app never builds a `ServerCore`, so
+/// `state.server` stays `None` and the webview would otherwise be left with no
+/// token — every request to the external server then 403s, which looks like a
+/// broken timeline rather than an auth failure.
+pub async fn seed_api_auth_key_for_external_server(app: &tauri::AppHandle) {
+    let store = SettingsStore::get(app).ok().flatten().unwrap_or_default();
+    if !store.recording.api_auth {
+        return;
+    }
+    let data_dir = screenpipe_core::paths::default_screenpipe_data_dir();
+    let settings_key = if store.recording.api_key.is_empty() {
+        None
+    } else {
+        Some(store.recording.api_key.clone())
+    };
+    match screenpipe_engine::auth_key::resolve_api_auth_key(&data_dir, settings_key.as_deref())
+        .await
+    {
+        Ok(key) => {
+            info!("external server: seeded api auth key for the webview");
+            crate::store::seed_api_auth_key(key);
+        }
+        Err(e) => error!("external server: failed to resolve api auth key: {}", e),
+    }
+}
+
+/// Attach the viewer without publishing capture intent or entering recorder lifecycle code.
+async fn attach_external_server(state: &RecordingState, app: &tauri::AppHandle) -> Result<(), String> {
+    state.set_capture_intent(false);
+    seed_api_auth_key_for_external_server(app).await;
+    let port = configured_local_api_port(app);
+    let healthy = probe_server_health(
+        &format!("http://localhost:{port}/health"),
+        crate::store::resolved_api_auth_key().as_deref(),
+    )
+    .await;
+    if healthy {
+        crate::health::set_boot_phase("ready", Some("attached to external server"));
+        crate::health::set_recording_status(crate::health::RecordingStatus::Recording);
+    } else {
+        crate::health::set_boot_phase("error", Some("external server unreachable"));
+        crate::health::set_recording_status(crate::health::RecordingStatus::Error);
+    }
+    Ok(())
+}
+
 /// Start recording. Requires the server to be running.
 #[tauri::command]
 #[specta::specta]
@@ -877,6 +940,10 @@ async fn start_capture_inner(
     app: tauri::AppHandle,
     explicit_resume: bool,
 ) -> Result<(), String> {
+    if external_server_mode() {
+        return attach_external_server(&state, &app).await;
+    }
+
     if crate::storage_migration::is_running(&app) {
         return Err("Storage migration is running. Recording resumes when it finishes.".into());
     }
@@ -1110,6 +1177,10 @@ pub async fn spawn_screenpipe(
     app: tauri::AppHandle,
     _override_args: Option<Vec<String>>,
 ) -> Result<(), String> {
+    if external_server_mode() {
+        return attach_external_server(&state, &app).await;
+    }
+
     if crate::storage_migration::is_running(&app) {
         return Err("Storage migration is running. Recording resumes when it finishes.".into());
     }
@@ -1328,6 +1399,10 @@ async fn spawn_screenpipe_after_migration(
     state: &RecordingState,
     app: tauri::AppHandle,
 ) -> Result<(), String> {
+    if external_server_mode() {
+        return attach_external_server(state, &app).await;
+    }
+
     info!(
         "spawn_screenpipe: starting server (capture intended: {})",
         state.capture_intended()
@@ -2005,6 +2080,10 @@ pub(crate) async fn start_capture_internal(
     state: &RecordingState,
     app: &tauri::AppHandle,
 ) -> Result<(), String> {
+    if external_server_mode() {
+        return attach_external_server(state, app).await;
+    }
+
     let store = SettingsStore::get(app).ok().flatten().unwrap_or_default();
     require_recording_access(app, &store)?;
 
@@ -2600,7 +2679,7 @@ mod history_access_tests {
 
     #[test]
     fn consumer_free_and_unattributed_accounts_are_restricted() {
-        assert!(history_access_restricted(false, true));
+        assert_eq!(history_access_restricted(false, true), !cfg!(feature = "no-account-gate"));
     }
 
     #[test]

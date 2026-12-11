@@ -265,13 +265,22 @@ fn get_env(name: &str) -> String {
     std::env::var(String::from(name)).unwrap_or(String::from(""))
 }
 
-/// Returns true when SCREENPIPE_SKIP_ONBOARDING is set to a truthy value
+#[cfg(all(
+    feature = "no-account-gate",
+    any(feature = "official-build", feature = "enterprise-build")
+))]
+compile_error!("no-account-gate is only supported in personal source builds");
+
+/// Personal builds skip onboarding; otherwise SCREENPIPE_SKIP_ONBOARDING accepts a truthy value
 /// ("1", "true", "yes" — case-insensitive). Escape hatch for corp VDI,
 /// headless containers, MDM-preseeded deploys, and any environment where
 /// the interactive onboarding cannot complete (sandboxed WebView2, blocked
 /// egress, missing permissions dialog). When set, startup marks onboarding
 /// complete so the app lands on the main view.
 fn should_skip_onboarding() -> bool {
+    if cfg!(feature = "no-account-gate") {
+        return true;
+    }
     std::env::var("SCREENPIPE_SKIP_ONBOARDING")
         .ok()
         .map(|s| matches!(s.trim().to_lowercase().as_str(), "1" | "true" | "yes"))
@@ -1988,6 +1997,13 @@ async fn main() {
             // to avoid competing with Tauri's UI runtime.
             // Two-phase startup: ServerCore (DB + HTTP + pipes) then CaptureSession (vision + audio).
             'start_server: {
+                if crate::recording::external_server_mode() {
+                    let app_for_seed = app_handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        crate::recording::seed_api_auth_key_for_external_server(&app_for_seed).await;
+                    });
+                    break 'start_server;
+                }
                 let store_clone = store.clone();
                 let data_dir_clone = data_dir.clone();
                 if !crate::recording::server_access_allowed(&app_handle, &store_clone) {

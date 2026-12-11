@@ -322,6 +322,9 @@ custom-protocol = ["tauri/custom-protocol"]
 # Source builds without this flag will show "auto-updates unavailable"
 official-build = []
 
+# Personal local-only build: retain Chronicle desktop access.
+no-account-gate = []
+
 # The standard app includes managed capabilities; account/config selects them
 # at runtime. Keep the legacy package feature for existing MDM installations.
 enterprise-support = [
