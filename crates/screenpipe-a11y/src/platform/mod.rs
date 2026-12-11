@@ -1,5 +1,6 @@
 // screenpipe — AI that knows everything you've seen, said, or heard
 // https://screenpipe.com
+
 //! Platform-specific UI event capture implementations
 
 #[cfg(any(target_os = "windows", test))]
@@ -19,6 +20,9 @@ mod windows_uia_tests;
 
 #[cfg(target_os = "linux")]
 pub mod linux;
+
+#[cfg(target_os = "linux")]
+pub mod linux_kwin;
 
 // Re-export platform-specific types with common names
 #[cfg(target_os = "macos")]
