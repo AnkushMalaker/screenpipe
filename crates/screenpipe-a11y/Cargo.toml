@@ -91,6 +91,8 @@ zbus = { workspace = true }
 evdev = "0.13"
 # fcntl for non-blocking I/O on evdev fds
 libc = { workspace = true }
+# Private temporary files for KWin focus snapshot scripts
+tempfile = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }
