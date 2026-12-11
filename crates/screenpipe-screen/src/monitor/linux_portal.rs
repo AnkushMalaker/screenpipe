@@ -34,7 +34,7 @@ use std::{
     os::fd::OwnedFd,
     rc::Rc,
     sync::{
-        atomic::{AtomicU64, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
         Arc, Condvar, Mutex, Weak,
     },
     thread,
@@ -111,6 +111,7 @@ struct PortalShared {
     generation: AtomicU64,
     lifecycle: AsyncMutex<()>,
     monitors: Mutex<HashMap<u32, MonitorDescriptor>>,
+    layout_enumerated: AtomicBool,
     node_by_monitor: Mutex<HashMap<u32, u32>>,
     active_requests: Mutex<HashMap<u32, usize>>,
     frames: Mutex<HashMap<u32, PortalFrame>>,
@@ -147,6 +148,7 @@ impl PortalShared {
             generation: AtomicU64::new(0),
             lifecycle: AsyncMutex::new(()),
             monitors: Mutex::new(HashMap::new()),
+            layout_enumerated: AtomicBool::new(false),
             node_by_monitor: Mutex::new(HashMap::new()),
             active_requests: Mutex::new(HashMap::new()),
             frames: Mutex::new(HashMap::new()),
@@ -254,6 +256,7 @@ impl PortalCaptureSession {
 
         let changed = {
             let mut current = self.shared.monitors.lock().unwrap();
+            self.shared.layout_enumerated.store(true, Ordering::Release);
             if *current == layout {
                 false
             } else {
@@ -273,11 +276,12 @@ impl PortalCaptureSession {
     }
 
     pub(super) fn register_monitor(self: &Arc<Self>, monitor_id: u32, data: MonitorData) {
-        self.shared
-            .monitors
-            .lock()
-            .unwrap()
-            .insert(monitor_id, MonitorDescriptor::new(monitor_id, data));
+        let mut monitors = self.shared.monitors.lock().unwrap();
+        // Enumeration owns the complete layout. Existing capture handles may still
+        // carry pre-hotplug positions or IDs; do not let them undo that snapshot.
+        if !self.shared.layout_enumerated.load(Ordering::Acquire) {
+            monitors.insert(monitor_id, MonitorDescriptor::new(monitor_id, data));
+        }
     }
 
     pub(super) fn begin_capture(
@@ -287,20 +291,10 @@ impl PortalCaptureSession {
     ) -> Result<PortalCaptureRequest> {
         self.register_monitor(monitor_id, data);
 
-        if self.shared.phase.load(Ordering::Acquire) == PORTAL_RUNNING
-            && !self
-                .shared
-                .node_by_monitor
-                .lock()
-                .unwrap()
-                .contains_key(&monitor_id)
-        {
-            tracing::info!(
-                "monitor {} is not in the active Wayland portal session; rebuilding it",
-                monitor_id
-            );
-            self.invalidate_current();
-        }
+        // A running portal may contain only the displays the user selected (or
+        // that KDE could restore after hotplug). Retrying an unselected display
+        // must not tear down the selected displays and repeat the same grant.
+        // Real topology changes are handled by set_monitor_layout instead.
 
         *self
             .shared
@@ -1211,6 +1205,78 @@ mod tests {
             height: 1080,
             name: name.to_string(),
         }
+    }
+
+    fn test_session() -> Arc<PortalCaptureSession> {
+        let (shutdown_tx, _) = watch::channel(false);
+        let (generation_tx, _) = watch::channel(7);
+        let shared = Arc::new(PortalShared::default());
+        shared.generation.store(7, Ordering::Release);
+        shared.phase.store(PORTAL_RUNNING, Ordering::Release);
+        shared.node_by_monitor.lock().unwrap().insert(1, 11);
+        Arc::new(PortalCaptureSession {
+            shared,
+            shutdown_tx,
+            generation_tx,
+        })
+    }
+
+    fn data(x: i32) -> MonitorData {
+        MonitorData {
+            width: 1920,
+            height: 1080,
+            x,
+            y: 0,
+            name: "display".into(),
+            is_primary: x == 0,
+        }
+    }
+
+    #[test]
+    fn repeated_unselected_capture_preserves_selected_session() {
+        let session = test_session();
+        for _ in 0..100 {
+            let request = session.begin_capture(2, data(1920)).unwrap();
+            let error = session
+                .wait_for_frame_after(2, None, Duration::ZERO, request)
+                .unwrap_err();
+            assert!(error.to_string().contains("was not selected"));
+            assert_eq!(session.shared.generation.load(Ordering::Acquire), 7);
+            assert_eq!(session.shared.phase.load(Ordering::Acquire), PORTAL_RUNNING);
+            assert_eq!(
+                session.shared.node_by_monitor.lock().unwrap().get(&1),
+                Some(&11)
+            );
+        }
+        let request = session.begin_capture(1, data(0)).unwrap();
+        store_frame(&session.shared, 1, 1, 1, vec![1, 2, 3, 255]);
+        let frame = session
+            .wait_for_frame_after(1, None, Duration::ZERO, request)
+            .unwrap();
+        assert_eq!(frame.width(), 1);
+        assert!(session.shared.active_requests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn stale_capture_handles_cannot_overwrite_enumerated_layout() {
+        let session = test_session();
+        session
+            .shared
+            .monitors
+            .lock()
+            .unwrap()
+            .insert(1, monitor(1, 1920, 1920, "display"));
+        session
+            .shared
+            .layout_enumerated
+            .store(true, Ordering::Release);
+        let request = session.begin_capture(1, data(0)).unwrap();
+        session.register_monitor(99, data(0));
+        let monitors = session.shared.monitors.lock().unwrap();
+        assert_eq!(monitors.len(), 1);
+        assert_eq!(monitors[&1].x, 1920);
+        drop(monitors);
+        drop(request);
     }
 
     #[test]
