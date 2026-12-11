@@ -24,15 +24,22 @@
 //! by the same event that changed the focus.
 
 use parking_lot::Mutex;
+use serde::Deserialize;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, OnceLock};
 use std::time::{Duration, Instant};
 use tracing::{debug, warn};
 use zbus::blocking::Connection;
 
 /// The script KWin runs on our behalf.
 const WATCHER_JS: &str = include_str!("linux_kwin_watcher.js");
+/// One-shot KWin script for fresh focused-window output admission.
+const FOCUS_JS: &str = include_str!("linux_kwin_focus.js");
+
+const FOCUS_OBJECT_PATH: &str = "/com/screenpipe/FocusSnapshot";
+static FOCUS_QUERY_ID: AtomicU64 = AtomicU64::new(0);
 
 const SERVICE: &str = "com.screenpipe.KWinWatcher";
 const OBJECT_PATH: &str = "/com/screenpipe/KWinWatcher";
@@ -251,6 +258,136 @@ pub fn get_kwin_active_window_info() -> Option<(String, String, i32)> {
     Some((class, caption, pid))
 }
 
+#[derive(Clone, Debug, Deserialize)]
+struct FocusRect {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct FocusOutput {
+    name: String,
+    rect: FocusRect,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct FocusSnapshotPayload {
+    window: Option<FocusRect>,
+    outputs: Vec<FocusOutput>,
+}
+
+struct FocusSnapshotReceiver {
+    done: mpsc::Sender<String>,
+}
+
+#[zbus::interface(name = "com.screenpipe.FocusSnapshot")]
+impl FocusSnapshotReceiver {
+    fn snapshot(&self, json: &str) {
+        let _ = self.done.send(json.to_owned());
+    }
+}
+
+fn valid_focus_rect(r: &FocusRect) -> bool {
+    [r.x, r.y, r.width, r.height].iter().all(|v| v.is_finite()) && r.width > 0.0 && r.height > 0.0
+}
+
+fn resolve_focused_output_name(payload: &FocusSnapshotPayload) -> Option<String> {
+    let window = payload.window.as_ref()?;
+    if !valid_focus_rect(window) {
+        return None;
+    }
+    let cx = window.x + window.width / 2.0;
+    let cy = window.y + window.height / 2.0;
+    payload.outputs.iter().find_map(|output| {
+        if output.name.is_empty() || !valid_focus_rect(&output.rect) {
+            return None;
+        }
+        let within = cx >= output.rect.x
+            && cx < output.rect.x + output.rect.width
+            && cy >= output.rect.y
+            && cy < output.rect.y + output.rect.height;
+        within.then(|| output.name.clone())
+    })
+}
+
+/// Freshly query KWin for the connector name (e.g. `HDMI-A-1`, `DP-1`) of the
+/// output currently hosting the focused window.
+///
+/// Fails closed (`None`) outside KDE or when KWin reports no visible focused
+/// window, matching the macOS/Windows text-admission contract.
+pub fn get_kwin_focused_output_fresh() -> Option<String> {
+    if !is_kde_session() {
+        return None;
+    }
+
+    let (send, recv) = mpsc::channel();
+    let conn = zbus::blocking::connection::Builder::session()
+        .ok()?
+        .method_timeout(Duration::from_secs(1))
+        .serve_at(FOCUS_OBJECT_PATH, FocusSnapshotReceiver { done: send })
+        .ok()?
+        .build()
+        .ok()?;
+    let destination = conn.unique_name()?.as_str().to_owned();
+
+    let mut script = tempfile::Builder::new()
+        .prefix("screenpipe-kwin-focus-")
+        .suffix(".js")
+        .tempfile()
+        .ok()?;
+    let encoded_dest = serde_json::to_string(&destination).ok()?;
+    writeln!(script, "var destination = {encoded_dest};").ok()?;
+    script.write_all(FOCUS_JS.as_bytes()).ok()?;
+    script.flush().ok()?;
+
+    let script_path = script.path().to_str()?;
+    let script_name = format!(
+        "screenpipe-focus-{}-{}",
+        std::process::id(),
+        FOCUS_QUERY_ID.fetch_add(1, Ordering::Relaxed)
+    );
+    let reply = conn
+        .call_method(
+            Some("org.kde.KWin"),
+            "/Scripting",
+            Some("org.kde.kwin.Scripting"),
+            "loadScript",
+            &(script_path, &script_name),
+        )
+        .ok()?;
+    let id: i32 = reply.body().deserialize().ok()?;
+    if id < 0 {
+        debug!("kwin: KWin rejected focus query script");
+        return None;
+    }
+
+    let json = (|| -> Option<String> {
+        conn.call_method(
+            Some("org.kde.KWin"),
+            format!("/Scripting/Script{id}"),
+            Some("org.kde.kwin.Script"),
+            "run",
+            &(),
+        )
+        .ok()?;
+        recv.recv_timeout(Duration::from_secs(1)).ok()
+    })();
+
+    let _ = conn.call_method(
+        Some("org.kde.KWin"),
+        "/Scripting",
+        Some("org.kde.kwin.Scripting"),
+        "unloadScript",
+        &script_name,
+    );
+
+    let json = json?;
+    let payload: FocusSnapshotPayload = serde_json::from_str(&json).ok()?;
+    resolve_focused_output_name(&payload)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -269,5 +406,54 @@ mod tests {
         // Reporting only from `windowActivated` would leave screenpipe blind
         // until the next focus change.
         assert!(WATCHER_JS.contains("onActivated(workspace.activeWindow)"));
+    }
+
+    #[test]
+    fn focus_script_targets_snapshot_interface() {
+        assert!(FOCUS_JS.contains(FOCUS_OBJECT_PATH));
+        assert!(FOCUS_JS.contains("com.screenpipe.FocusSnapshot"));
+        assert!(FOCUS_JS.contains("Snapshot"));
+    }
+
+    #[test]
+    fn resolves_focused_output_by_window_center_with_half_open_edges() {
+        let payload = FocusSnapshotPayload {
+            window: Some(FocusRect {
+                x: 1800.0,
+                y: 100.0,
+                width: 400.0,
+                height: 600.0,
+            }),
+            outputs: vec![
+                FocusOutput {
+                    name: "DP-1".into(),
+                    rect: FocusRect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 1920.0,
+                        height: 1080.0,
+                    },
+                },
+                FocusOutput {
+                    name: "HDMI-A-1".into(),
+                    rect: FocusRect {
+                        x: 1920.0,
+                        y: 0.0,
+                        width: 1920.0,
+                        height: 1080.0,
+                    },
+                },
+            ],
+        };
+        assert_eq!(
+            resolve_focused_output_name(&payload),
+            Some("HDMI-A-1".into())
+        );
+
+        let missing = FocusSnapshotPayload {
+            window: None,
+            outputs: payload.outputs.clone(),
+        };
+        assert_eq!(resolve_focused_output_name(&missing), None);
     }
 }

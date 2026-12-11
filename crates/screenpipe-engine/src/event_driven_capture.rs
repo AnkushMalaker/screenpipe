@@ -1307,6 +1307,7 @@ pub(crate) async fn event_driven_capture_loop(
                         &vision_metrics,
                         &monitor_liveness,
                         Duration::from_millis(duration_ms),
+                        None,
                     );
                 } else if let Some(kind) = output.corrupt {
                     // Frame rejected as corrupt (black / green band) — distinct
@@ -2391,6 +2392,7 @@ pub(crate) async fn event_driven_capture_loop(
                                 &vision_metrics,
                                 &monitor_liveness,
                                 Duration::from_millis(duration_ms),
+                                None,
                             );
                         } else {
                             // Capture skipped — content dedup, window filter, or
@@ -3320,6 +3322,7 @@ async fn redacted_focus_check(
 }
 
 #[cfg(any(not(target_os = "windows"), test))]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn focused_window_is_on_monitor(
     window: Option<screenpipe_a11y::ElementBounds>,
     monitor: &TreeWalkerConfig,
@@ -3357,7 +3360,18 @@ async fn monitor_hosts_focused_window(params: &CaptureParams<'_>) -> bool {
         .flatten()
             == Some(params.monitor_id)
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        tokio::task::spawn_blocking(
+            screenpipe_a11y::platform::linux::get_focused_window_output_fresh,
+        )
+        .await
+        .ok()
+        .flatten()
+        .as_deref()
+            == Some(params.monitor.name())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         let bounds = tokio::task::spawn_blocking(|| {
             #[cfg(target_os = "macos")]

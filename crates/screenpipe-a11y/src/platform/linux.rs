@@ -1021,6 +1021,12 @@ pub fn get_active_window_info_fresh() -> Option<(String, String, i32)> {
         .or_else(get_x11_active_window_info)
 }
 
+/// Get the connector name of the display hosting the currently focused window,
+/// without using cached observer state.
+pub fn get_focused_window_output_fresh() -> Option<String> {
+    crate::platform::linux_kwin::get_kwin_focused_output_fresh()
+}
+
 fn get_hyprland_active_window_info() -> Option<(String, String, i32)> {
     if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none()
         && std::env::var("XDG_CURRENT_DESKTOP").map_or(true, |desktop| {
